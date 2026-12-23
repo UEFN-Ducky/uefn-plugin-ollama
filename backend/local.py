@@ -298,7 +298,7 @@ def list_local(base_url: str) -> dict[str, Any]:
         size = int(item.get("size") or 0)
         total += max(0, size)
         details = item.get("details") if isinstance(item.get("details"), dict) else {}
-        info = ollama_model_info(base, name)
+        info = ollama_model_info(base, name, str(item.get("digest") or ""))
         caps = [str(c).lower() for c in (info.get("capabilities") or [])]
         live = loaded.get(name)
         models.append(

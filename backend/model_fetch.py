@@ -157,25 +157,29 @@ def fetch_models(base_url: str, **_kw: Any) -> list[ModelInfo]:
     return _fetch_ollama(base_url)
 
 
-def _peek_cache(base: str, name: str) -> dict[str, Any] | None:
+def _peek_cache(base: str, name: str, digest: str = "") -> dict[str, Any] | None:
+    """Cached /api/show for ``name``; a different ``digest`` (model pulled again) is a miss."""
     _load_disk()
     hit = _OLLAMA_INFO_CACHE.get((base, name))
     if hit is None:
         return None
     if (time.time() - hit[0]) >= _CACHE_TTL_S:
         return None
+    if digest and str(hit[1].get("digest") or "") != digest:
+        return None
     return hit[1]
 
 
-def ollama_model_info(base_url: str, model: str) -> dict[str, Any]:
-    """Return caps/context/parameters via /api/show (cached)."""
+def ollama_model_info(base_url: str, model: str, digest: str = "") -> dict[str, Any]:
+    """Return caps/context/parameters via /api/show, asked once per model name + digest."""
     from .ollama_url import normalize_ollama_base
 
     base = normalize_ollama_base(base_url or "")
     name = (model or "").strip()
+    digest = (digest or "").strip()
     if not name:
         return {"context_length": None, "capabilities": [], "parameters": {}}
-    cached = _peek_cache(base, name)
+    cached = _peek_cache(base, name, digest)
     if cached is not None:
         return cached
 
@@ -192,7 +196,10 @@ def ollama_model_info(base_url: str, model: str) -> dict[str, Any]:
         if isinstance(data, dict):
             info = parse_show_payload(data)
     except Exception:
-        pass
+        # Not cached: a failed ask is not "this model has no size"; the next list load asks again.
+        return info
+    if digest:
+        info["digest"] = digest
     _cache_put(_OLLAMA_INFO_CACHE, (base, name), (time.time(), info))
     try:
         _save_disk()
@@ -306,13 +313,16 @@ def enrich_and_cache(base_url: str, names: list[str]) -> list[ModelInfo]:
     return models
 
 
-def _show_many(base: str, names: list[str]) -> dict[str, dict[str, Any]]:
+def _show_many(
+    base: str, names: list[str], digests: dict[str, str] | None = None
+) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     if not names:
         return out
+    digests = digests or {}
     workers = min(8, len(names))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(ollama_model_info, base, n): n for n in names}
+        futs = {pool.submit(ollama_model_info, base, n, digests.get(n, "")): n for n in names}
         for fut, name in futs.items():
             try:
                 out[name] = fut.result()
@@ -333,15 +343,17 @@ def _fetch_ollama(base_url: str) -> list[ModelInfo]:
     base = normalize_ollama_base(base_url)
     tag_rows = read_tags(base)
     names: list[str] = []
+    digests: dict[str, str] = {}
     for item in tag_rows:
         name = (item.get("name") or "").strip()
         if name:
             names.append(name)
+            digests[name] = str(item.get("digest") or "").strip()
     skip = os.environ.get("DUCKY_OLLAMA_SKIP_ENRICH", "").strip() in ("1", "true", "yes")
     models: list[ModelInfo] = []
     misses: list[str] = []
     for name in names:
-        cached = _peek_cache(base, name)
+        cached = _peek_cache(base, name, digests.get(name, ""))
         if cached is not None:
             models.append(model_from_show(name, cached))
         elif skip:
@@ -349,7 +361,7 @@ def _fetch_ollama(base_url: str) -> list[ModelInfo]:
         else:
             misses.append(name)
     if misses:
-        shown = _show_many(base, misses)
+        shown = _show_many(base, misses, digests)
         for name in misses:
             models.append(model_from_show(name, shown.get(name) or {}))
         _publish_host_catalog(models)
